@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,6 +91,7 @@ import org.privacyguides.verifiedapps.R
 import org.privacyguides.verifiedapps.data.Hashes
 import org.privacyguides.verifiedapps.data.InternalDatabaseInfo
 import org.privacyguides.verifiedapps.data.VerificationInfo
+import org.privacyguides.verifiedapps.internalVerificationInfoDatabaseByPackage
 
 @Composable
 fun AppListScreen(
@@ -102,8 +104,8 @@ fun AppListScreen(
         name: String,
         packageName: String,
         hash: Hashes,
-        icon: Drawable,
-        internalDatabaseInfo: InternalDatabaseInfo,
+        icon: Drawable?,
+        internalDatabaseInfo: InternalDatabaseInfo?,
         isSystemApp: Boolean,
     ) -> Unit,
     onQueryChange: (query: String) -> Unit,
@@ -199,11 +201,12 @@ fun AppListScreen(
 
     val userVisibleEntries = remember(
         appListUiState.userEntries,
+        appListUiState.notInstalledEntries,
         searchQuery,
         statusFilterMask,
         sortOrder,
     ) {
-        appListUiState.userEntries
+        (appListUiState.userEntries + appListUiState.notInstalledEntries)
             .filter { it.matchesStatusFilters(statusFilterMask) && it.matchesSearch(searchQuery) }
             .sortedWith { a, b -> compareAppListEntries(a, b, sortOrder) }
     }
@@ -471,8 +474,8 @@ private fun AppListEntriesBody(
         name: String,
         packageName: String,
         hash: Hashes,
-        icon: Drawable,
-        internalDatabaseInfo: InternalDatabaseInfo,
+        icon: Drawable?,
+        internalDatabaseInfo: InternalDatabaseInfo?,
         isSystemApp: Boolean,
     ) -> Unit,
     modifier: Modifier = Modifier,
@@ -524,23 +527,28 @@ private fun AppListEntriesBody(
                 ),
             ) {
                 items(visibleEntries, key = { it.packageName }) { entry ->
-                    val status = entry.internalDatabaseInfo.internalDatabaseStatus
+                    val info = entry.internalDatabaseInfo
                     ListItem(
                         modifier = Modifier.clickable {
                             onClickAppItem(
                                 entry.name,
                                 entry.packageName,
                                 entry.hashes,
-                                AppIconCache.get(packageManager, entry.packageName),
-                                entry.internalDatabaseInfo,
+                                // getApplicationIcon throws for a package that is not installed.
+                                info?.let { AppIconCache.get(packageManager, entry.packageName) },
+                                info,
                                 isSystemApp,
                             )
                         },
                         leadingContent = {
-                            AppListItemIcon(
-                                packageName = entry.packageName,
-                                modifier = Modifier.size(48.dp),
-                            )
+                            if (info == null) {
+                                Spacer(Modifier.size(48.dp))
+                            } else {
+                                AppListItemIcon(
+                                    packageName = entry.packageName,
+                                    modifier = Modifier.size(48.dp),
+                                )
+                            }
                         },
                         headlineContent = {
                             Text(
@@ -552,19 +560,36 @@ private fun AppListEntriesBody(
                         },
                         supportingContent = {
                             Text(
-                                text = entry.packageName,
+                                text = if (info == null) {
+                                    internalVerificationInfoDatabaseByPackage[entry.packageName]?.hashesList
+                                        .orEmpty()
+                                        .flatMap { it.sources }
+                                        .distinct()
+                                        .joinToString { it.displayName }
+                                } else if (entry.matchesStatusFilter(AppListFilter.VERIFIED)) {
+                                    pluralStringResource(
+                                        R.plurals.app_list_matches,
+                                        info.sources.size,
+                                        info.sources.size,
+                                        info.sources.joinToString { it.displayName },
+                                    )
+                                } else {
+                                    stringResource(R.string.app_list_no_matches)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },
-                        trailingContent = {
-                            Icon(
-                                imageVector = entry.internalDatabaseInfo.statusIcon(),
-                                contentDescription = stringResource(status.labelRes()),
-                                tint = status.contentColor(),
-                            )
+                        trailingContent = info?.let {
+                            {
+                                Icon(
+                                    imageVector = info.statusIcon(),
+                                    contentDescription = stringResource(info.internalDatabaseStatus.labelRes()),
+                                    tint = info.internalDatabaseStatus.contentColor(),
+                                )
+                            }
                         },
                     )
                 }
@@ -586,6 +611,7 @@ private fun appListFilterLabel(filter: AppListFilter): String = when (filter) {
     AppListFilter.VERIFIED -> stringResource(R.string.app_list_filter_verified)
     AppListFilter.NOT_IN_DATABASE -> stringResource(R.string.app_list_filter_not_in_database)
     AppListFilter.MISMATCH -> stringResource(R.string.app_list_filter_mismatch)
+    AppListFilter.NOT_INSTALLED -> stringResource(R.string.app_list_filter_not_installed)
 }
 
 @Composable

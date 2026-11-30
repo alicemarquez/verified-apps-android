@@ -3,16 +3,19 @@
 
 package org.privacyguides.verifiedapps.github
 
+import android.annotation.SuppressLint
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
-import androidx.annotation.RequiresApi
+import org.privacyguides.verifiedapps.Source
 
 /**
  * Maps Android install metadata to [app-submission.yml] `appSource` dropdown values.
  *
  * Detection is best-effort: the installer-of-record can be missing, spoofed, or reported as the
- * system package installer (common for F-Droid). Unmapped installers fall back to [APP_SOURCE_OTHER].
+ * system package installer (common for F-Droid). [detectKnownAppSource] only trusts exact
+ * [INSTALLER_TO_APP_SOURCE] entries; [detectAppSource] also guesses from installer name substrings
+ * and falls back to [APP_SOURCE_OTHER].
  */
 object AppInstallSource {
 
@@ -35,11 +38,24 @@ object AppInstallSource {
         // F-Droid
         "org.fdroid.fdroid" to APP_SOURCE_F_DROID,
         "org.fdroid.basic" to APP_SOURCE_F_DROID,
+        // F-Droid clients; in the form, Aurora Droid would otherwise hit the "aurora" fallback
+        "com.aurora.adroid" to APP_SOURCE_F_DROID,
+        "com.looker.droidify" to APP_SOURCE_F_DROID,
+        "com.machiav3lli.fdroid" to APP_SOURCE_F_DROID,
         // Accrescent
         "app.accrescent.client" to APP_SOURCE_ACCRESCENT,
         // Git hosting / release clients (when they remain installer of record)
         "com.github.android" to APP_SOURCE_GITHUB,
         "com.gitlab.android" to APP_SOURCE_GITLAB,
+        // Obtainium downloads release APKs directly; in the form, its F-Droid build must not hit "fdroid"
+        "dev.imranr.obtainium" to APP_SOURCE_DEV_WEBSITE,
+        "dev.imranr.obtainium.fdroid" to APP_SOURCE_DEV_WEBSITE,
+    )
+
+    /** The installer of record for APK files opened by hand; as initiator it says nothing. */
+    private val SYSTEM_PACKAGE_INSTALLERS = setOf(
+        "com.google.android.packageinstaller",
+        "com.android.packageinstaller",
     )
 
     private val INITIATING_BROWSER_INSTALLERS = setOf(
@@ -52,37 +68,76 @@ object AppInstallSource {
         "com.sec.android.app.sbrowser",
     )
 
+    /** The source shown in the submission form: the known source, else a best guess. */
     fun detectAppSource(packageManager: PackageManager, packageName: String): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return detectFromInstallSourceInfo(packageManager, packageName)
-        }
-        @Suppress("DEPRECATION")
-        mapInstaller(packageManager.getInstallerPackageName(packageName))?.let { return it }
-        return APP_SOURCE_OTHER
+        val (installing, initiating, packageSource) = readInstallInfo(packageManager, packageName)
+        return mapInstaller(installing)
+            ?: mapInstaller(initiating)
+            ?: knownAppSource(installing, initiating, packageSource)
+            ?: if (packageSource == PackageInstaller.PACKAGE_SOURCE_STORE) {
+                APP_SOURCE_GOOGLE_PLAY
+            } else {
+                APP_SOURCE_OTHER
+            }
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private fun detectFromInstallSourceInfo(
+    /**
+     * The source [packageName] was installed from, or null when unknown. Never guesses, because
+     * the result decides the app's status icon in the app list.
+     */
+    fun detectKnownAppSource(packageManager: PackageManager, packageName: String): String? {
+        val (installing, initiating, packageSource) = readInstallInfo(packageManager, packageName)
+        return knownAppSource(installing, initiating, packageSource)
+    }
+
+    internal fun knownAppSource(installing: String?, initiating: String?, packageSource: Int): String? =
+        INSTALLER_TO_APP_SOURCE[installing] ?: INSTALLER_TO_APP_SOURCE[initiating] ?: when {
+            installing in SYSTEM_PACKAGE_INSTALLERS ||
+                initiating in INITIATING_BROWSER_INSTALLERS ||
+                packageSource == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE ||
+                packageSource == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE -> APP_SOURCE_DEV_WEBSITE
+            else -> null
+        }
+
+    /** Installing package, initiating package and package source; all unknown if not installed. */
+    @SuppressLint("InlinedApi") // PACKAGE_SOURCE_* are compile-time constants, valid on every API level
+    private fun readInstallInfo(
         packageManager: PackageManager,
         packageName: String,
-    ): String {
-        try {
+    ): Triple<String?, String?, Int> = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val sourceInfo = packageManager.getInstallSourceInfo(packageName)
-            mapInstaller(sourceInfo.installingPackageName)?.let { return it }
-            mapInstaller(sourceInfo.initiatingPackageName)?.let { return it }
-            if (sourceInfo.initiatingPackageName in INITIATING_BROWSER_INSTALLERS) {
-                return APP_SOURCE_DEV_WEBSITE
-            }
-            when (sourceInfo.packageSource) {
-                PackageInstaller.PACKAGE_SOURCE_STORE -> return APP_SOURCE_GOOGLE_PLAY
-                PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE,
-                PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE,
-                -> return APP_SOURCE_DEV_WEBSITE
-            }
-        } catch (_: PackageManager.NameNotFoundException) {
-            return APP_SOURCE_OTHER
+            Triple(
+                sourceInfo.installingPackageName,
+                sourceInfo.initiatingPackageName,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    sourceInfo.packageSource
+                } else {
+                    PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED
+                },
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val installer = packageManager.getInstallerPackageName(packageName)
+            Triple(installer, null, PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED)
         }
-        return APP_SOURCE_OTHER
+    } catch (_: PackageManager.NameNotFoundException) {
+        Triple(null, null, PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED)
+    } catch (_: IllegalArgumentException) {
+        // getInstallerPackageName throws this instead for a package that is not installed.
+        Triple(null, null, PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED)
+    }
+
+    /** The database sources an app from [appSource] may be listed under; empty when unknown. */
+    fun databaseSources(appSource: String?): Set<Source> = when (appSource) {
+        APP_SOURCE_GOOGLE_PLAY -> setOf(Source.GOOGLE_PLAY_STORE)
+        // F-Droid clients don't expose which repository an app came from.
+        APP_SOURCE_F_DROID -> Source.entries.filterTo(HashSet()) { "F-Droid" in it.displayName }
+        APP_SOURCE_ACCRESCENT -> setOf(Source.ACCRESCENT)
+        // Android can't say which site a sideloaded APK came from.
+        APP_SOURCE_GITHUB, APP_SOURCE_GITLAB, APP_SOURCE_CODEBERG, APP_SOURCE_DEV_WEBSITE ->
+            setOf(Source.DIRECT_APK_LINK, Source.WEBSITE, Source.GITHUB, Source.GITLAB, Source.CODEBERG)
+        else -> emptySet()
     }
 
     internal fun mapInstaller(installerPackage: String?): String? {

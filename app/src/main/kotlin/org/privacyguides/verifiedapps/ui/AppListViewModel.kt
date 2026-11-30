@@ -19,10 +19,14 @@ import kotlinx.coroutines.withContext
 import org.privacyguides.verifiedapps.data.Hashes
 import org.privacyguides.verifiedapps.data.InternalDatabaseInfo
 import org.privacyguides.verifiedapps.data.VerificationInfo
+import org.privacyguides.verifiedapps.github.AppInstallSource
+import org.privacyguides.verifiedapps.internalVerificationInfoDatabaseByPackage
 
 data class AppListUiState(
     val userEntries: List<AppListEntry> = emptyList(),
     val systemEntries: List<AppListEntry> = emptyList(),
+    /** Database packages that are not installed, as user-list entries. */
+    val notInstalledEntries: List<AppListEntry> = emptyList(),
     val isLoadingUser: Boolean = false,
     val isLoadingSystem: Boolean = false,
     val isRefreshing: Boolean = false,
@@ -47,16 +51,22 @@ class AppListViewModel(application: Application) : AndroidViewModel(application)
         userLoadStarted = true
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingUser = true) }
+            val installed = withContext(Dispatchers.Default) { queryInstalledPackages() }
             val entries = withContext(Dispatchers.Default) {
                 buildAppListEntries(
-                    packages = queryInstalledPackages().user,
+                    packages = installed.user,
                     packageManager = packageManager,
                     selfPackageName = selfPackageName,
                     getHashesFromPackageInfo = getHashesFromPackageInfo,
                     getInternalDatabaseInfoFromVerificationInfo = getInternalDatabaseInfoFromVerificationInfo,
                 )
             }
-            _uiState.update { it.copy(userEntries = entries, isLoadingUser = false) }
+            val notInstalled = withContext(Dispatchers.Default) {
+                notInstalledEntries(installed, selfPackageName)
+            }
+            _uiState.update {
+                it.copy(userEntries = entries, notInstalledEntries = notInstalled, isLoadingUser = false)
+            }
         }
     }
 
@@ -122,10 +132,14 @@ class AppListViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 null
             }
+            val notInstalled = withContext(Dispatchers.Default) {
+                notInstalledEntries(installed, selfPackageName)
+            }
             _uiState.update { state ->
                 state.copy(
                     userEntries = userEntries,
                     systemEntries = systemEntries ?: state.systemEntries,
+                    notInstalledEntries = notInstalled,
                     isRefreshing = false,
                 )
             }
@@ -140,6 +154,13 @@ class AppListViewModel(application: Application) : AndroidViewModel(application)
             user = allPackages.filter { it.packageName !in systemPackageNames },
             system = allPackages.filter { it.packageName in systemPackageNames },
         )
+    }
+
+    private fun notInstalledEntries(installed: InstalledPackages, selfPackageName: String): List<AppListEntry> {
+        val installedNames = (installed.user + installed.system).mapTo(HashSet()) { it.packageName }
+        return internalVerificationInfoDatabaseByPackage.keys
+            .filter { it !in installedNames && it != selfPackageName }
+            .map { AppListEntry(it, it, Hashes(emptyList(), emptyList(), false), internalDatabaseInfo = null) }
     }
 
     private data class InstalledPackages(
@@ -164,12 +185,16 @@ internal fun buildAppListEntries(
     val applicationInfo = packageInfo.applicationInfo ?: return@mapNotNull null
     val name = packageManager.getApplicationLabel(applicationInfo).toString()
     val hashes = getHashesFromPackageInfo(packageInfo)
-    val verificationInfo = VerificationInfo(packageInfo.packageName, hashes)
+    val verificationInfo = VerificationInfo(
+        packageInfo.packageName,
+        hashes,
+        AppInstallSource.detectKnownAppSource(packageManager, packageInfo.packageName),
+        packageInfo.isDebugSigned(),
+    )
 
     AppListEntry(
         name = name,
         packageName = packageInfo.packageName,
-        packageInfo = packageInfo,
         hashes = hashes,
         internalDatabaseInfo = getInternalDatabaseInfoFromVerificationInfo(verificationInfo),
     )

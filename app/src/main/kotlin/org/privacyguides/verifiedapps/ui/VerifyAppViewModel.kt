@@ -18,6 +18,7 @@ import org.privacyguides.verifiedapps.data.Hashes
 import org.privacyguides.verifiedapps.data.InternalDatabaseInfo
 import org.privacyguides.verifiedapps.data.VerificationInfo
 import org.privacyguides.verifiedapps.data.VerifyAppUiState
+import org.privacyguides.verifiedapps.github.AppInstallSource
 import org.privacyguides.verifiedapps.internalDatabaseInfoFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +29,9 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.UUID
 
 class VerifyAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -39,7 +43,7 @@ class VerifyAppViewModel(application: Application) : AndroidViewModel(applicatio
         name: String,
         packageName: String,
         hashes: Hashes,
-        internalDatabaseInfo: InternalDatabaseInfo,
+        internalDatabaseInfo: InternalDatabaseInfo?,
         isSystemApp: Boolean = false,
     ) {
         _uiState.update {
@@ -56,7 +60,7 @@ class VerifyAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setAppIcon(icon: Drawable) {
+    fun setAppIcon(icon: Drawable?) {
         _uiState.update { it.copy(icon = icon) }
     }
 
@@ -136,7 +140,15 @@ class VerifyAppViewModel(application: Application) : AndroidViewModel(applicatio
                     packageManager.getApplicationLabel(applicationInfo).toString(),
                     packageName,
                     hashes,
-                    getInternalDatabaseInfoFromVerificationInfo(VerificationInfo(packageName, hashes)),
+                    getInternalDatabaseInfoFromVerificationInfo(
+                        // An APK file is a direct download wherever it is opened from.
+                        VerificationInfo(
+                            packageName,
+                            hashes,
+                            AppInstallSource.APP_SOURCE_DEV_WEBSITE,
+                            packageInfo.isDebugSigned(),
+                        ),
+                    ),
                     isSystemApp = packageManager.isInstalledSystemPackage(packageName),
                 )
                 setAppIcon(packageManager.getApplicationIcon(applicationInfo))
@@ -152,6 +164,26 @@ class VerifyAppViewModel(application: Application) : AndroidViewModel(applicatio
 /** Format a digest as upper-case, colon-separated hex (the fingerprint form users compare). */
 internal fun ByteArray.toUpperColonHex(): String =
     joinToString(":") { "%02x".format(it) }.uppercase()
+
+/** Whether a current signer is the Android SDK debug certificate. */
+internal fun PackageInfo.isDebugSigned(): Boolean {
+    val factory = CertificateFactory.getInstance("X.509")
+    return signingInfo?.apkContentsSigners.orEmpty().any { signature ->
+        try {
+            val certificate = factory.generateCertificate(signature.toByteArray().inputStream()) as X509Certificate
+            isDebugCertificateSubject(certificate.subjectX500Principal.name)
+        } catch (_: CertificateException) {
+            false
+        }
+    }
+}
+
+/**
+ * [subject] in RFC 2253 form, as `X500Principal.getName()` returns it. Current Android build tools
+ * encode the debug subject country-first; keytool-made debug keystores have it the other way round.
+ */
+internal fun isDebugCertificateSubject(subject: String): Boolean =
+    subject == "C=US,O=Android,CN=Android Debug" || subject == "CN=Android Debug,O=Android,C=US"
 
 private fun PackageManager.isInstalledSystemPackage(packageName: String): Boolean =
     getInstalledPackages(PackageManager.MATCH_SYSTEM_ONLY)

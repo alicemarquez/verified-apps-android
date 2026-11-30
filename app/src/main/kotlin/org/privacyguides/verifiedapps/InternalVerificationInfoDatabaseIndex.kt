@@ -7,6 +7,7 @@ package org.privacyguides.verifiedapps
 import org.privacyguides.verifiedapps.data.InternalDatabaseInfo
 import org.privacyguides.verifiedapps.data.InternalDatabaseStatus
 import org.privacyguides.verifiedapps.data.VerificationInfo
+import org.privacyguides.verifiedapps.github.AppInstallSource
 
 /**
  * Package-name index over [internalVerificationInfoDatabase] for O(1) lookups.
@@ -34,15 +35,54 @@ internal fun internalDatabaseInfoFor(
     verificationInfo: VerificationInfo,
     byPackage: Map<String, InternalDatabaseVerificationInfo> = internalVerificationInfoDatabaseByPackage,
 ): InternalDatabaseInfo {
+    if (verificationInfo.debugSigned) {
+        return InternalDatabaseInfo(
+            InternalDatabaseStatus.DEBUG_SIGNED,
+            listOf(Source.NONE),
+            verificationInfo.installSource,
+        )
+    }
     val matchedInfo = byPackage[verificationInfo.packageName]
-        ?: return InternalDatabaseInfo(InternalDatabaseStatus.NOT_FOUND, listOf(Source.NONE))
+        ?: return InternalDatabaseInfo(
+            InternalDatabaseStatus.NOT_FOUND,
+            listOf(Source.NONE),
+            verificationInfo.installSource,
+        )
 
-    val matchedHashes = matchedInfo.hashesList.find {
+    val (matching, other) = matchedInfo.hashesList.partition {
         it.matchesSigningFingerprints(verificationInfo.hashes)
     }
-    return if (matchedHashes != null) {
-        InternalDatabaseInfo(InternalDatabaseStatus.MATCH, matchedHashes.sources)
+    val otherSources = other.flatMap { it.sources }.distinct()
+    val installSources = AppInstallSource.databaseSources(verificationInfo.installSource)
+    if (matching.isEmpty()) {
+        val appHashes = verificationInfo.hashes
+        val status = when {
+            other.any { appHashes.isProperSubsetOf(it) } -> InternalDatabaseStatus.KEY_OLDER
+            other.any { it.isProperSubsetOf(appHashes) } -> InternalDatabaseStatus.KEY_NEWER
+            otherSources.any { it in installSources } -> InternalDatabaseStatus.NOMATCH
+            else -> InternalDatabaseStatus.NOMATCH_OTHER_SOURCE
+        }
+        return InternalDatabaseInfo(status, listOf(Source.NONE), verificationInfo.installSource)
+    }
+    val sources = matching.flatMap { it.sources }.distinct()
+    val status = if (installSources.isEmpty() ||
+        sources.any {
+            it in installSources || it == Source.HTTPS_VERIFIED_DOMAIN || it == Source.DNS_VERIFIED_DOMAIN
+        }
+    ) {
+        InternalDatabaseStatus.MATCH
     } else {
-        InternalDatabaseInfo(InternalDatabaseStatus.NOMATCH, listOf(Source.NONE))
+        InternalDatabaseStatus.MATCH_OTHER_SOURCE
+    }
+    return InternalDatabaseInfo(status, sources, verificationInfo.installSource)
+}
+
+/** Link to the submission issue a database `Hashes.issues` reference ("GH-123", "CB-45") names, or null. */
+internal fun submissionIssueUrl(issue: String): String? {
+    val match = Regex("(GH|CB)-([0-9]+)").matchEntire(issue) ?: return null
+    val (tracker, number) = match.destructured
+    return when (tracker) {
+        "GH" -> "https://github.com/privacyguides/verified-apps/issues/$number"
+        else -> "https://codeberg.org/privacyguides/verified-apps/issues/$number"
     }
 }

@@ -48,7 +48,7 @@ android {
         // CalVer YY.MM.PATCH (e.g. 26.6.0). versionCode = YY*1_000_000 + MM*10_000 + PATCH.
         val releaseVersionYear = 26
         val releaseVersionMonth = 11
-        val releaseVersionPatch = 0
+        val releaseVersionPatch = 2
         versionCode = releaseVersionYear * 1_000_000 + releaseVersionMonth * 10_000 + releaseVersionPatch
         versionName = "${releaseVersionYear}.${releaseVersionMonth}.${releaseVersionPatch}"
 
@@ -144,10 +144,18 @@ android {
     // variant for emulator preview — staging is minified and carries a merged
     // baseline profile whose .dm install fails on many emulators
     // (INSTALL_BASELINE_PROFILE_FAILED).
+    // Otherwise debug + staging get the debug overlay (red icon, red About banner, debug_build = true);
+    // it is an else because both overlays define ic_launcher_background.
     if (playBuild) {
         listOf("debug", "staging", "release").forEach { name ->
             sourceSets.getByName(name) {
                 res.srcDir("src/play/res")
+            }
+        }
+    } else {
+        listOf("debug", "staging").forEach { name ->
+            sourceSets.getByName(name) {
+                res.srcDir("src/debugIcon/res")
             }
         }
     }

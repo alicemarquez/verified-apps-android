@@ -14,7 +14,8 @@ data class VerifyAppUiState(
     val icon: Drawable? = null,
     val apkFailedToParse: Boolean = false,
     val isSystemApp: Boolean = false,
-    val internalDatabaseInfo: InternalDatabaseInfo = InternalDatabaseInfo(
+    /** Null for a database app that is not installed. */
+    val internalDatabaseInfo: InternalDatabaseInfo? = InternalDatabaseInfo(
         InternalDatabaseStatus.NOT_FOUND,
         listOf(Source.NONE),
     ),
@@ -23,18 +24,31 @@ data class VerifyAppUiState(
 data class InternalDatabaseInfo(
     val internalDatabaseStatus: InternalDatabaseStatus,
     val sources: List<Source>,
+    val installSource: String? = null,
 )
 
 enum class InternalDatabaseStatus {
     NOT_FOUND,
     MATCH,
+    /** Matches an entry, but none from the source the app was installed from. */
+    MATCH_OTHER_SOURCE,
     NOMATCH,
+    /** Matches no entry, and no entry is from the source the app was installed from. */
+    NOMATCH_OTHER_SOURCE,
+    /** Signed with the Android SDK debug certificate; wins over any database result. */
+    DEBUG_SIGNED,
+    /** Matches no entry, but an entry's history is part of the app's: the app rotated to a newer key. */
+    KEY_NEWER,
+    /** Matches no entry, but the app's history is part of an entry's: the app still has an older key. */
+    KEY_OLDER,
 }
 
 data class Hashes(
     val sources: List<Source>,
     val hashes: List<String>,
     val hasMultipleSigners: Boolean,
+    /** Issue reference ("GH-123", "CB-45") of each of [sources], in order; empty in older databases. */
+    val issues: List<String> = emptyList(),
 ) {
     /**
      * Whether [other] describes the same signing configuration as this entry.
@@ -46,6 +60,22 @@ data class Hashes(
         }
         return hashes.toSet() == other.hashes.toSet()
     }
+
+    /** Whether this single-signer history is a proper, non-empty part of [other]'s, as after a key rotation. */
+    fun isProperSubsetOf(other: Hashes): Boolean {
+        if (hasMultipleSigners || other.hasMultipleSigners) {
+            return false
+        }
+        val mine = hashes.toSet()
+        val theirs = other.hashes.toSet()
+        return mine.isNotEmpty() && mine != theirs && theirs.containsAll(mine)
+    }
 }
 
-data class VerificationInfo(val packageName: String, val hashes: Hashes)
+data class VerificationInfo(
+    val packageName: String,
+    val hashes: Hashes,
+    /** An `AppInstallSource.APP_SOURCE_*` value, null when unknown. */
+    val installSource: String? = null,
+    val debugSigned: Boolean = false,
+)

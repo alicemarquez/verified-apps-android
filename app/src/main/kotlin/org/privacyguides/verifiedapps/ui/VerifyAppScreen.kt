@@ -67,6 +67,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import com.google.accompanist.drawablepainter.rememberDrawablePainter
 import kotlinx.coroutines.launch
 import org.privacyguides.verifiedapps.R
@@ -75,7 +76,10 @@ import org.privacyguides.verifiedapps.data.Hashes
 import org.privacyguides.verifiedapps.data.InternalDatabaseInfo
 import org.privacyguides.verifiedapps.data.InternalDatabaseStatus
 import org.privacyguides.verifiedapps.codeberg.CodebergAppSubmission
+import org.privacyguides.verifiedapps.github.AppInstallSource
 import org.privacyguides.verifiedapps.github.GitHubAppSubmission
+import org.privacyguides.verifiedapps.internalVerificationInfoDatabaseByPackage
+import org.privacyguides.verifiedapps.submissionIssueUrl
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,7 +90,8 @@ fun VerifyAppScreen(
     packageName: String,
     hashes: Hashes,
     onLaunchedEffectHashEmpty: () -> Unit,
-    internalDatabaseInfo: InternalDatabaseInfo,
+    /** Null for a database app that is not installed: there is nothing to verify. */
+    internalDatabaseInfo: InternalDatabaseInfo?,
     apkFailedToParse: Boolean,
     showHasMultipleSigners: Boolean,
     showSharingTools: Boolean,
@@ -100,12 +105,12 @@ fun VerifyAppScreen(
     val verticalScroll = rememberScrollState()
     var pendingGitHubSubmissionUri by remember { mutableStateOf<Uri?>(null) }
     LaunchedEffect(Unit) {
-        if (hashes.hashes.isEmpty()) {
+        if (internalDatabaseInfo != null && hashes.hashes.isEmpty()) {
             onLaunchedEffectHashEmpty()
         }
     }
 
-    val databaseStatus = internalDatabaseInfo.internalDatabaseStatus
+    val databaseStatus = internalDatabaseInfo?.internalDatabaseStatus
 
     pendingGitHubSubmissionUri?.let { issueUri ->
         AlertDialog(
@@ -196,17 +201,33 @@ fun VerifyAppScreen(
                         )
                     }
                     Text(text = name, style = MaterialTheme.typography.headlineSmallEmphasized)
-                    Text(
-                        text = packageName,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = hashes.hashes.joinToString("\n"),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    if (showHasMultipleSigners) {
+                    // A not-installed app is named by its package name and has no fingerprints of its own.
+                    if (internalDatabaseInfo != null) {
+                        Text(
+                            text = packageName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = hashes.hashes.joinToString("\n"),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.detected_install_source,
+                                when (val installSource = internalDatabaseInfo.installSource) {
+                                    null -> stringResource(R.string.install_source_unknown)
+                                    AppInstallSource.APP_SOURCE_DEV_WEBSITE ->
+                                        stringResource(R.string.install_source_direct_download)
+                                    else -> installSource
+                                },
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (showHasMultipleSigners && internalDatabaseInfo != null) {
                         Text(
                             text = stringResource(
                                 R.string.has_multiple_signers_debug,
@@ -218,7 +239,19 @@ fun VerifyAppScreen(
                 }
             }
 
-            Card(
+            val showGitHubSubmit = when {
+                // A debug key says nothing about who built the app, so it is not worth submitting.
+                databaseStatus == null || databaseStatus == InternalDatabaseStatus.DEBUG_SIGNED -> false
+                alwaysShowGitHubSubmit -> true
+                databaseStatus in listOf(
+                    InternalDatabaseStatus.NOMATCH,
+                    InternalDatabaseStatus.NOMATCH_OTHER_SOURCE,
+                    InternalDatabaseStatus.KEY_NEWER,
+                    InternalDatabaseStatus.KEY_OLDER,
+                ) -> true
+                else -> !isSystemApp && databaseStatus == InternalDatabaseStatus.NOT_FOUND
+            }
+            if (databaseStatus != null) Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(
@@ -255,97 +288,20 @@ fun VerifyAppScreen(
                             )
                         }
                     }
-                }
-            }
-
-            if (databaseStatus == InternalDatabaseStatus.MATCH) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
+                    databaseStatus.explanationRes()?.let {
                         Text(
-                            text = stringResource(databaseStatus.infoRes()),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Text(
-                            text = stringResource(R.string.internal_database_sources_label),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Column {
-                            internalDatabaseInfo.sources.forEach { source ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = source.displayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                    if (source == Source.HTTPS_VERIFIED_DOMAIN ||
-                                        source == Source.DNS_VERIFIED_DOMAIN
-                                    ) {
-                                        Spacer(Modifier.width(4.dp))
-                                        Icon(
-                                            imageVector = Icons.Default.Verified,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        Text(
-                            text = stringResource(R.string.internal_database_sources_explanation),
+                            text = stringResource(it),
+                            modifier = Modifier.fillMaxWidth(),
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
-                }
-            }
-
-            val showGitHubSubmit = if (isSystemApp) {
-                alwaysShowGitHubSubmit
-            } else {
-                databaseStatus == InternalDatabaseStatus.NOT_FOUND ||
-                    databaseStatus == InternalDatabaseStatus.NOMATCH ||
-                    alwaysShowGitHubSubmit
-            }
-            if (showGitHubSubmit) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        val verificationData =
-                            GitHubAppSubmission.buildVerificationInfo(packageName, hashes)
-                        when (databaseStatus) {
-                            InternalDatabaseStatus.NOT_FOUND -> {
-                                Text(
-                                    text = stringResource(R.string.not_found_submit_message),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                            }
-                            InternalDatabaseStatus.NOMATCH -> {
-                                Text(
-                                    text = stringResource(R.string.nomatch_github_submit_message),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                            }
-                            InternalDatabaseStatus.MATCH -> Unit
+                    if (showGitHubSubmit) {
+                        if (databaseStatus == InternalDatabaseStatus.NOT_FOUND) {
+                            Text(
+                                text = stringResource(R.string.not_found_submit_message),
+                                modifier = Modifier.fillMaxWidth(),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                         }
                         Button(
                             modifier = Modifier.fillMaxWidth(),
@@ -369,6 +325,7 @@ fun VerifyAppScreen(
                             Button(
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
+                                    val verificationData = GitHubAppSubmission.buildVerificationInfo(packageName, hashes)
                                     coroutineScope.launch {
                                         copyVerificationInfoToClipboard(
                                             context = context,
@@ -391,7 +348,99 @@ fun VerifyAppScreen(
                 }
             }
 
-            if (showSharingTools) {
+            internalVerificationInfoDatabaseByPackage[packageName]?.hashesList
+                ?.sortedByDescending { it.matchesSigningFingerprints(hashes) }
+                ?.forEach { entry ->
+                    val entryMatches = internalDatabaseInfo != null && entry.matchesSigningFingerprints(hashes)
+                    val entryPartlyMatches = internalDatabaseInfo != null &&
+                        (entry.isProperSubsetOf(hashes) || hashes.isProperSubsetOf(entry))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (internalDatabaseInfo != null) Text(
+                                text = stringResource(
+                                    if (entryMatches) {
+                                        R.string.database_entry_matches
+                                    } else if (entryPartlyMatches) {
+                                        R.string.database_entry_partial_match
+                                    } else {
+                                        R.string.database_entry_does_not_match
+                                    },
+                                ),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (entryMatches) {
+                                    InternalDatabaseStatus.MATCH.contentColor()
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                            Text(
+                                text = entry.hashes.joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            entry.sources.indices
+                                .groupBy { entry.issues.getOrElse(it) { "" } }
+                                .forEach { (issue, indices) ->
+                                    Column {
+                                        indices.map { entry.sources[it] }.distinct().forEach { source ->
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = source.displayName,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                )
+                                                // A badge on a non-matching entry would read as a verification.
+                                                if (entryMatches &&
+                                                    (
+                                                        source == Source.HTTPS_VERIFIED_DOMAIN ||
+                                                            source == Source.DNS_VERIFIED_DOMAIN
+                                                        )
+                                                ) {
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Default.Verified,
+                                                        contentDescription = null,
+                                                        tint = InternalDatabaseStatus.MATCH.contentColor(),
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    submissionIssueUrl(issue)?.let { url ->
+                                        OutlinedButton(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            onClick = {
+                                                openSubmissionUri(context, url.toUri(), R.string.link_no_browser)
+                                            },
+                                        ) {
+                                            Text(
+                                                stringResource(
+                                                    if (issue.startsWith("GH-")) {
+                                                        R.string.submission_on_github
+                                                    } else {
+                                                        R.string.submission_on_codeberg
+                                                    },
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                }
+
+            if (showSharingTools && internalDatabaseInfo != null) {
                 val verificationData = GitHubAppSubmission.buildVerificationInfo(packageName, hashes)
                 val mimeType = "text/plain"
                 val clipLabel = stringResource(R.string.verification_info_clip_label)
